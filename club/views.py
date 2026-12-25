@@ -9,6 +9,7 @@ import time
 import uuid
 import zipfile
 from datetime import timedelta
+from datetime import datetime as dt
 from decimal import Decimal
 from functools import lru_cache, wraps
 import pyotp
@@ -35,6 +36,16 @@ from .forms import ScopedForm, FORM_FIELDS, SignupForm, InviteForm, ProfileForm,
 from .permissions import RESOURCES, MANAGERS, FINANCE, scoped, can_write, audience, own_members
 from .security import cipher, audit, throttle, clear_throttle, recent_passkey, verify_totp
 from .birthdays import annual_birthdays
+from .rental_pdf import (render_contract, render_booking_receipt, render_return_slip,
+                         render_pickup_slip, render_documents, render_settlement, settle_contract)
+
+DOCS = {
+    'contract': (render_contract, 'vertrag'),
+    'receipt': (render_booking_receipt, 'buchungsbeleg'),
+    'return': (render_return_slip, 'rueckgabeschein'),
+    'pickup': (render_pickup_slip, 'abholschein'),
+}
+
 
 def club_required(view):
     @login_required
@@ -225,7 +236,20 @@ def dashboard(request):
         birthdays.sort(key=lambda b: b['date'])
     return render(request, 'club/dashboard.html', {'active': 'dashboard', 'today': today, 'member_count': members.exclude(status='left').count() if request.role in MANAGERS else own_members(request).count(), 'new_members': members.filter(joined__gte=today - timedelta(days=30)).count() if request.role in MANAGERS else None, 'event_count': events.count(), 'task_count': tasks.count(), 'open_amount': payments.filter(paid_on=None).aggregate(total=Sum('amount'))['total'] or Decimal(0), 'paid_amount': payments.exclude(paid_on=None).aggregate(total=Sum('amount'))['total'] or Decimal(0), 'next_event': events.first(), 'events': events, 'tasks': tasks, 'news': audience(request, News.objects.filter(club=request.club)), 'birthdays': birthdays, 'own_members': own_members(request)})
 
-ACTIVE = {'mitglieder': 'members', 'familien': 'family', 'gruppen': 'groups', 'termine': 'events', 'news': 'news', 'aufgaben': 'tasks', 'dienste': 'shifts', 'protokolle': 'minutes', 'beitraege': 'finance', 'beitragsarten': 'finance'}
+ACTIVE = {'mitglieder': 'members',
+          'familien': 'family',
+          'gruppen': 'groups',
+          'termine': 'events',
+          'news': 'news',
+          'aufgaben': 'tasks',
+          'dienste': 'shifts',
+          'protokolle': 'minutes',
+          'beitraege': 'finance',
+          'beitragsarten': 'finance',
+          'vermietung': 'rental',
+          'kurse': 'courses',
+          'mietbares': 'rentables',
+          'mietpreise': 'rentprices'}
 
 @club_required
 def listing(request, key):
@@ -234,6 +258,14 @@ def listing(request, key):
     if query:
         if key == 'mitglieder': qs = qs.filter(Q(first_name__icontains=query) | Q(last_name__icontains=query) | Q(number__icontains=query) | Q(email__icontains=query))
         elif key == 'beitraege': qs = qs.filter(Q(member__first_name__icontains=query) | Q(member__last_name__icontains=query))
+        elif key == 'vermietung':
+            qs = qs.filter(Q(nameRenter__icontains=query) | Q(nameParticipant__icontains=query) | Q(email__icontains=query))
+        elif key == 'kurse':
+            qs = qs.filter(courseName__icontains=query)
+        elif key == 'mietbares':
+            qs = qs.filter(Q(rentalObjectCategory__icontains=query) | Q(rentalObjectMaker__icontains=query))
+        elif key == 'mietpreise':
+            qs = qs.filter(description__icontains=query)
         else:
             field = 'name' if key in ('familien', 'gruppen', 'beitragsarten') else 'title'
             qs = qs.filter(**{field + '__icontains': query})
@@ -272,6 +304,7 @@ def detail(request, key, pk):
     if key == 'mitglieder': context['history'] = Audit.objects.filter(club=request.club, object_type='Member', object_id=str(obj.pk)).select_related('actor')
     if key == 'familien': context['family_members'] = obj.members.all()
     if key == 'protokolle': context['minute_tasks'] = Task.objects.filter(club=request.club, minutes=obj) if request.role in MANAGERS else Task.objects.filter(club=request.club, minutes=obj, assignee=request.user)
+    if key == 'vermietung': context['today'] = timezone.localdate()
     return render(request, 'club/detail.html', context)
 
 @club_required
@@ -289,11 +322,19 @@ def edit(request, key, pk=None):
         with transaction.atomic():
             saved = form.save(commit=False)
             saved.club = request.club
-            if hasattr(saved, 'author') and not saved.author_id: saved.author = request.user
+            if hasattr(saved, 'author') and not saved.author_id:
+                saved.author = request.user
+            if key == 'vermietung' and not pk:
+                saved.editorRentalBegin = request.user
             saved.save()
             form.save_m2m()
             audit(request, gettext_noop('Geändert') if pk else gettext_noop('Angelegt'), saved)
+        if key == 'vermietung' and not pk:
+            messages.success(request, gettext_lazy('Mietvertrag angelegt.'))
+            return redirect('listing', key='vermietung')
         messages.success(request, gettext_lazy('%(resource)s gespeichert.') % {'resource': RESOURCES[key][2]})
+        if key == 'vermietung' and pk is None:
+            return redirect('rental_document', pk=saved.pk, kind='all')
         return redirect('detail', key=key, pk=saved.pk)
     return render(request, 'club/form.html', {'form': form, 'title': (gettext_lazy('%(resource)s bearbeiten') if pk else gettext_lazy('%(resource)s anlegen')) % {'resource': RESOURCES[key][2]}, 'key': key, 'active': ACTIVE[key], 'obj': obj if pk else None})
 
@@ -691,3 +732,56 @@ def import_template(request):
     response = HttpResponse(buf.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     response['Content-Disposition'] = 'attachment; filename="mitgliedervorlage.xlsx"'
     return response
+
+def download(content,kind,name):
+    response = HttpResponse(content,content_type=kind)
+    response['Content-Disposition'] = f'attachment; filename="{name}"'
+    return response
+
+@club_required
+def rental_document(request, pk, kind):
+    contract = get_object_or_404(scoped(request, 'vermietung'), pk=pk)
+    if kind == 'all':
+        pdf = render_documents(contract)
+        filename = f'mietdokumente-{contract.pk}.pdf'
+    elif kind in DOCS:
+        renderer, stem = DOCS[kind]
+        pdf = renderer([contract])
+        filename = f'{stem}-{contract.pk}.pdf'
+    else:
+        raise Http404
+    audit(request, gettext_noop('Mietdokument heruntergeladen'), contract)
+    return download(pdf, 'application/pdf', filename)
+
+
+@club_required
+@require_POST
+def rental_settle(request, pk):
+    contract = get_object_or_404(scoped(request, 'vermietung'), pk=pk)
+    if contract.contractEnded:
+        messages.error(request, gettext_lazy('Dieser Vertrag ist bereits abgeschlossen.'))
+        return redirect('detail', key='vermietung', pk=pk)
+    state = request.POST.get('state_at_return') in ('yes', 'on', 'true', '1')
+    raw_end = request.POST.get('end_date', '').strip()
+    try:
+        end_date = dt.fromisoformat(raw_end).date() if raw_end else timezone.localdate()
+    except ValueError:
+        messages.error(request, gettext_lazy('Ungültiges Datum.'))
+        return redirect('detail', key='vermietung', pk=pk)
+    try:
+        already_paid = Decimal(request.POST.get('already_paid') or '0')
+        settlement = settle_contract(contract, end_date=end_date, already_paid=already_paid, include_fee=request.POST.get('fee_at_return') in ('yes', 'on', 'true', '1'))
+    except (ValueError, ArithmeticError) as exc:
+        messages.error(request, str(exc))
+        return redirect('detail', key='vermietung', pk=pk)
+    contract.rentalEnd = timezone.make_aware(
+        dt.combine(end_date, dt.max.time()), timezone.get_current_timezone())
+    contract.contractEnded = True
+    contract.rentalEndObjectCodeId = contract.rentalEndObjectCodeId or contract.rentalBeginObjectCodeId
+    contract.rentalObjectStateAtReturn = state
+    contract.editorRentalEnd = request.user
+    contract.save(update_fields=['rentalEnd', 'contractEnded', 'rentalEndObjectCodeId',
+                                 'rentalObjectStateAtReturn', 'editorRentalEnd', 'updated_at'])
+    audit(request, gettext_noop('Mietvertrag abgeschlossen'), contract)
+    pdf = render_settlement(contract, settlement)
+    return download(pdf, 'application/pdf', f'abrechnung-{contract.pk}.pdf')
