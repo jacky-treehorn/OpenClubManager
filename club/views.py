@@ -318,6 +318,8 @@ def edit(request, key, pk=None):
     if key == 'aufgaben' and request.GET.get('minutes'):
         initial['minutes'] = get_object_or_404(scoped(request, 'protokolle'), pk=checked_uuid(request.GET['minutes']))
     form = Form(request.POST or None, instance=obj, request=request, initial=initial)
+    if key == 'vermietung' and pk is None:
+        form.fields.pop('contractEnded', None)
     if request.method == 'POST' and form.is_valid():
         with transaction.atomic():
             saved = form.save(commit=False)
